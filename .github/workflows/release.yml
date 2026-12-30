@@ -7,6 +7,17 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: "macOS Runner 节点池（如遇排队超时可切换其他池重试）"
+        required: false
+        default: "macos-26-intel"
+        type: choice
+        options:
+          - macos-26-intel
+          - macos-15-intel
+          - macos-15
+          - macos-latest
 
 concurrency:
   group: release-${{ github.ref }}
@@ -31,7 +42,6 @@ jobs:
       - name: Build Windows portable binary
         shell: pwsh
         run: |
-          go mod tidy
           New-Item -ItemType Directory -Force -Path dist/ChatterVoice-win64 | Out-Null
           $env:CGO_ENABLED = "1"
           go build -ldflags "-H=windowsgui -s -w" -o dist/ChatterVoice-win64/ChatterVoice.exe ./cmd/chattervoice
@@ -48,7 +58,8 @@ jobs:
           path: dist/ChatterVoice-win64.zip
 
   build-macos:
-    runs-on: macos-latest
+    # 默认使用 Intel macOS 节点池交叉编译 arm64，避开 GitHub 长期拥堵的 macOS arm64 免费队列
+    runs-on: ${{ github.event.inputs.macos_runner || 'macos-26-intel' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -59,19 +70,23 @@ jobs:
           go-version: "1.22"
           cache-dependency-path: go.sum
 
-      - name: Build macOS .app bundle
+      - name: Build macOS .app bundle (arm64)
         run: |
-          go mod tidy
           APP_DIR="dist/ChatterVoice.app"
           rm -rf "$APP_DIR"
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Frameworks" "$APP_DIR/Contents/Resources"
           cp Info.plist "$APP_DIR/Contents/Info.plist"
-          CGO_ENABLED=1 go build -ldflags "-s -w" -o "$APP_DIR/Contents/MacOS/ChatterVoice" ./cmd/chattervoice
+          CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 \
+            CC="clang -arch arm64 -mmacosx-version-min=14.0" \
+            CXX="clang++ -arch arm64 -mmacosx-version-min=14.0" \
+            CGO_LDFLAGS="-mmacosx-version-min=14.0" \
+            go build -ldflags "-s -w" -o "$APP_DIR/Contents/MacOS/ChatterVoice" ./cmd/chattervoice
+          file "$APP_DIR/Contents/MacOS/ChatterVoice" | grep -q "arm64"
           SHERPA_DIR=$(go list -m -f '{{.Dir}}' github.com/k2-fsa/sherpa-onnx-go-macos)
           cp -L "$SHERPA_DIR"/lib/aarch64-apple-darwin/*.dylib "$APP_DIR/Contents/Frameworks/"
           chmod u+w "$APP_DIR/Contents/Frameworks/"*.dylib
           install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_DIR/Contents/MacOS/ChatterVoice"
-          codesign --force --deep --sign - "$APP_DIR" || true
+          codesign --force --deep --sign - "$APP_DIR"
           (cd dist && zip -qry ChatterVoice-macos-arm64.zip ChatterVoice.app)
 
       - name: Upload macOS artifact
@@ -95,6 +110,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             artifacts/ChatterVoice-win64/ChatterVoice-win64.zip
             artifacts/ChatterVoice-macos-arm64/ChatterVoice-macos-arm64.zip
@@ -109,6 +125,7 @@ jobs:
             自动构建自 `main` 分支（commit `${{ github.sha }}`）。
           prerelease: true
           make_latest: false
+          fail_on_unmatched_files: true
           files: |
             artifacts/ChatterVoice-win64/ChatterVoice-win64.zip
             artifacts/ChatterVoice-macos-arm64/ChatterVoice-macos-arm64.zip
