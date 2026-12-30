@@ -1,0 +1,6 @@
+.DS_Store
+/dist/
+/ChatterVoice
+/ChatterVoice.exe
+*.zip
+*.dmg

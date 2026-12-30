@@ -1,0 +1,114 @@
+name: Release ChatterVoice (Windows + macOS)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: go.sum
+
+      - name: Build Windows portable binary
+        shell: pwsh
+        run: |
+          go mod tidy
+          New-Item -ItemType Directory -Force -Path dist/ChatterVoice-win64 | Out-Null
+          $env:CGO_ENABLED = "1"
+          go build -ldflags "-H=windowsgui -s -w" -o dist/ChatterVoice-win64/ChatterVoice.exe ./cmd/chattervoice
+          $sherpaDir = go list -m -f '{{.Dir}}' github.com/k2-fsa/sherpa-onnx-go-windows
+          if ($sherpaDir) {
+            Copy-Item "$sherpaDir/lib/x86_64-pc-windows-gnu/*.dll" dist/ChatterVoice-win64/ -ErrorAction SilentlyContinue
+          }
+          Compress-Archive -Path dist/ChatterVoice-win64/* -DestinationPath dist/ChatterVoice-win64.zip -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChatterVoice-win64
+          path: dist/ChatterVoice-win64.zip
+
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache-dependency-path: go.sum
+
+      - name: Build macOS .app bundle
+        run: |
+          go mod tidy
+          APP_DIR="dist/ChatterVoice.app"
+          rm -rf "$APP_DIR"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Frameworks" "$APP_DIR/Contents/Resources"
+          cp Info.plist "$APP_DIR/Contents/Info.plist"
+          CGO_ENABLED=1 go build -ldflags "-s -w" -o "$APP_DIR/Contents/MacOS/ChatterVoice" ./cmd/chattervoice
+          SHERPA_DIR=$(go list -m -f '{{.Dir}}' github.com/k2-fsa/sherpa-onnx-go-macos)
+          cp -L "$SHERPA_DIR"/lib/aarch64-apple-darwin/*.dylib "$APP_DIR/Contents/Frameworks/"
+          chmod u+w "$APP_DIR/Contents/Frameworks/"*.dylib
+          install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_DIR/Contents/MacOS/ChatterVoice"
+          codesign --force --deep --sign - "$APP_DIR" || true
+          (cd dist && zip -qry ChatterVoice-macos-arm64.zip ChatterVoice.app)
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChatterVoice-macos-arm64
+          path: dist/ChatterVoice-macos-arm64.zip
+
+  release:
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create official GitHub Release (tag v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/ChatterVoice-win64/ChatterVoice-win64.zip
+            artifacts/ChatterVoice-macos-arm64/ChatterVoice-macos-arm64.zip
+
+      - name: Update latest pre-release build (main)
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-build
+          name: ChatterVoice Latest Build
+          body: |
+            自动构建自 `main` 分支（commit `${{ github.sha }}`）。
+          prerelease: true
+          make_latest: false
+          files: |
+            artifacts/ChatterVoice-win64/ChatterVoice-win64.zip
+            artifacts/ChatterVoice-macos-arm64/ChatterVoice-macos-arm64.zip
